@@ -1,0 +1,101 @@
+﻿    def _forward_bert_fusion(
+        self,
+        word_input_ids: torch.Tensor,                        # (B, W)
+        subword_input_ids: torch.Tensor,                     # (B, S)
+        attention_mask: torch.Tensor,                        # (B, S)
+        labels: Optional[torch.Tensor] = None,               # (B, W)
+        word_ids: Optional[List[List[Optional[int]]]] = None,
+    ) -> Dict[str, Any]:
+        """BERT fusion path: (LSTM + BERTPool)  Fusion  CRF.
+
+        Args:
+            word_input_ids: Word-level token IDs for LSTM path. Shape: `(B, W)`
+            subword_input_ids: BERT subword token IDs. Shape: `(B, S)`
+            attention_mask: Subword mask. Shape: `(B, S)`
+            labels: Optional true labels (word-level). Shape: `(B, W)`
+            word_ids: Subwordword mapping. List of length B.
+
+        Returns:
+            Dict with `loss` and `predictions`.
+        """
+        if word_ids is None:
+            raise ValueError("word_ids required for BERT fusion mode")
+
+        B, W = word_input_ids.shape
+        S = subword_input_ids.shape[1]
+
+        # ============================================================ #
+        # Step 1: LSTM Path (WORD-LEVEL) - FIXED in Step 5            #
+        # ============================================================ #
+        # Embed: (B, W) -> (B, W, 300)
+        lstm_embed = self.embedding(word_input_ids)
+        lstm_embed = self.dropout(lstm_embed)
+
+        # BiLSTM: (B, W, 300) -> (B, W, 512)
+        lstm_output, _ = self.lstm(lstm_embed)
+        lstm_output = self.dropout(lstm_output)
+
+        # STEP 5 ASSERTION: Verify LSTM is not zero
+        assert lstm_output.abs().sum() > 0, \
+            "LSTM output is all zeros! Check word_input_ids."
+
+        # ============================================================ #
+        # Step 2: BERT Path (SUBWORD-LEVEL)
+        # ============================================================ #
+        # Get BERT embeddings                              (B, S)  (B, S, 768)
+        bert_output = self.bert(
+            input_ids=subword_input_ids,
+            attention_mask=attention_mask,
+        )
+        bert_embeddings = bert_output.last_hidden_state   # (B, S, 768)
+
+        # Pool subwords to words                           (B, S, 768)  (B, W, 768)
+        bert_word_embeddings = pool_subwords_to_words(
+            bert_embeddings,
+            word_ids,
+            W,
+        )
+
+        # ============================================================ #
+        # Step 3: Fusion (Dynamic Attention)
+        # ============================================================ #
+        # Create word-level mask
+        word_mask = torch.zeros(
+            B, W,
+            dtype=torch.float,
+            device=word_input_ids.device,
+        )                                                 # (B, W)
+        
+        for b in range(B):
+            valid_word_ids = [wid for wid in word_ids[b] if wid is not None]
+            if valid_word_ids:
+                max_wid = max(valid_word_ids)
+                word_mask[b, :max_wid + 1] = 1.0
+
+        # Fuse LSTM and BERT                               (B, W, 512) + (B, W, 768)  (B, W, 512)
+        fused_features = self.fusion(
+            lstm_output=lstm_output,
+            bert_word_embeddings=bert_word_embeddings,
+            mask=word_mask,
+        )
+
+        # ============================================================ #
+        # Step 4: Classifier
+        # ============================================================ #
+        emissions = self.classifier(fused_features)       # (B, W, 512)  (B, W, C)
+
+        # ============================================================ #
+        # Step 5: CRF Decode
+        # ============================================================ #
+        mask = word_mask.bool()                           # (B, W)
+        predictions = self.crf.decode(emissions, mask)    # List[List[int]]
+
+        # ============================================================ #
+        # Step 6: Loss (if labels provided)
+        # ============================================================ #
+        output = {"predictions": predictions}
+        if labels is not None:
+            loss = self.crf(emissions, labels, mask)
+            output["loss"] = loss
+
+        return output

@@ -1,0 +1,21 @@
+﻿# =================================================================
+#  Dynamic Knowledge Graph + NER/RE System — Python Dependencies
+# =================================================================
+
+# Core ML Framework
+torch>=2.0.0
+
+# BERT Tokenizer & Models
+transformers>=4.40.0
+
+# Word2Vec Embeddings
+gensim>=4.3.0
+
+# CRF Layer
+TorchCRF>=1.1.0
+
+# Evaluation Metrics (Entity-level F1)
+seqeval>=1.2.2
+
+# Numpy (for reproducibility)
+numpy>=1.24.0
